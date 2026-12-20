@@ -1,0 +1,176 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # sing-box release the core library (libbox) is built from.
+  SINGBOX_VERSION: v1.14.10
+
+permissions:
+  contents: write
+
+jobs:
+  libbox:
+    name: Build sing-box core (libbox.aar)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore cached libbox
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: libbox.aar
+          key: libbox-${{ env.SINGBOX_VERSION }}-r1
+
+      - name: Checkout sing-box
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ env.SINGBOX_VERSION }}
+          path: core
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Go
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.12
+          cache: false
+
+      - name: Setup Java 17
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android NDK r28
+        if: steps.cache.outputs.cache-hit != 'true'
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+
+      # يكمل حتى لو فشل ويحفظ السجل
+      - name: Build libbox (keeps going, saves the log)
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: core
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set +e
+          {
+            make lib_install
+            export PATH="$PATH:$(go env GOPATH)/bin"
+            go run ./cmd/internal/build_libbox -target android -platform android/arm64,android/arm,android/amd64
+          } 2>&1 | tee "$GITHUB_WORKSPACE/libbox.log"
+          [ -f libbox.aar ] && cp libbox.aar "$GITHUB_WORKSPACE/libbox.aar"
+          exit 0
+
+      - name: Upload libbox
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox
+          path: libbox.aar
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload libbox log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-log
+          path: libbox.log
+          if-no-files-found: ignore
+
+  apk:
+    name: Build APK
+    needs: libbox
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # فك ضغط AuroraVPN.zip واستخراج كل شيء إلى الجذر
+      - name: Unzip project archive
+        run: |
+          if [ -f AuroraVPN.zip ]; then
+            unzip -o -q AuroraVPN.zip -d _unzipped
+            if [ -d _unzipped/AuroraVPN ]; then cp -a _unzipped/AuroraVPN/. . ; else cp -a _unzipped/. . ; fi
+            rm -rf _unzipped
+            echo "Extracted AuroraVPN.zip"
+          fi
+          ls -la
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: libbox
+          path: app/libs
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      # --continue يعرض كل الأخطاء بدل التوقف عند أولها
+      - name: Build release APK (collect all errors)
+        run: |
+          set +e
+          gradle --no-daemon --continue --stacktrace assembleRelease 2>&1 | tee build.log
+          grep -E "^e: |error:|FAILED|What went wrong|Execution failed|Unresolved reference" build.log | sort -u > errors.txt
+          {
+            echo "## Build errors ($(wc -l < errors.txt) lines)"
+            echo '```'
+            head -c 60000 errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build.log
+            errors.txt
+          if-no-files-found: ignore
+
+      - name: Collect APK
+        id: apk
+        run: |
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk AuroraVPN.apk
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No APK produced. See the build-logs artifact and the run summary."
+          fi
+
+      - name: Upload APK
+        if: steps.apk.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuroraVPN-apk
+          path: AuroraVPN.apk
+
+      - name: Publish GitHub Release (on version tags)
+        if: steps.apk.outputs.ok == 'true' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: AuroraVPN.apk
+
+      # يفشل في النهاية فقط بعد حفظ كل السجلات
+      - name: Fail if no APK
+        if: steps.apk.outputs.ok != 'true'
+        run: exit 1
